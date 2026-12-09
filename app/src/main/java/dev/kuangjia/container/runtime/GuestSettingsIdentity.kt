@@ -3,6 +3,8 @@ package dev.kuangjia.container.runtime
 import android.annotation.SuppressLint
 import android.os.Build
 import android.os.Bundle
+import android.os.Parcel
+import android.os.Parcelable
 import dev.kuangjia.container.hook.HookEngine
 import dev.kuangjia.container.hook.NativeBridge
 import io.github.libxposed.api.XposedInterface.*
@@ -40,30 +42,63 @@ internal object GuestSettingsIdentity {
         previous?.close()
     }
 
-    /** Platform copy keeps token, tag, permissions, device and the next source unchanged on API31+. */
+    /** Copy the platform's complete wire state without invoking its Binder-only unparcel path. */
     internal class SourceMethods private constructor(private val type: Class<*>,
-            private val packageName: java.lang.reflect.Method, private val uid: java.lang.reflect.Method,
-            private val pid: java.lang.reflect.Method, private val copy: java.lang.reflect.Method) {
+            private val state: java.lang.reflect.Method, private val stateType: Class<*>,
+            private val packageName: java.lang.reflect.Field, private val uid: java.lang.reflect.Field,
+            private val pid: java.lang.reflect.Field, private val creator: Parcelable.Creator<*>,
+            private val constructor: java.lang.reflect.Constructor<*>, private val sdk: Int) {
         fun mapped(source: Any?, authority: Any?, method: Any?, identity: GuestProcesses.Identity,
                    extras: Bundle?): Any? {
             if (source == null || !type.isInstance(source) || authority != "settings" || method !in reads) return null
             if (extras?.containsKey("_user") == true && extras.get("_user") != identity.physical.uid / 100000) return null
-            if (packageName.invoke(source) != identity.packageName || uid.invoke(source) != identity.physical.uid ||
-                pid.invoke(source) != identity.physical.pid) return null
-            return copy.invoke(source, identity.physical.hostPackageName)
+            val original = state.invoke(source)
+            check(stateType.isInstance(original)) { "Unsupported attribution source state" }
+            if (packageName.get(original) != identity.packageName || uid.getInt(original) != identity.physical.uid ||
+                !acceptsPid(pid.getInt(original), identity.physical.pid, sdk)) return null
+            // API31-33 expose pid only in AttributionSourceState. Their withPackageName rebuilds
+            // from a subset of fields, dropping a nondefault token and an explicit pid. Copy the
+            // actual version's Parcelable instead, retaining all fields (including future ones).
+            val parcel = Parcel.obtain()
+            val copy = try {
+                (original as Parcelable).writeToParcel(parcel, 0)
+                parcel.setDataPosition(0)
+                creator.createFromParcel(parcel).also {
+                    check(stateType.isInstance(it) && it !== original) { "Invalid attribution state copy" }
+                }
+            } finally { parcel.recycle() }
+            packageName.set(copy, identity.physical.hostPackageName)
+            return constructor.newInstance(copy)
         }
         companion object {
             // Reflection is validated once after the same Hidden API bootstrap as the Binder proxy.
             @SuppressLint("BlockedPrivateApi")
             fun read(): SourceMethods {
                 check(NativeBridge.ensureHiddenApiExemptions()) { "Settings source copy requires Hidden API access" }
-                val type = Class.forName("android.content.AttributionSource")
-                return SourceMethods(type, type.getMethod("getPackageName"), type.getMethod("getUid"),
-                    type.getDeclaredMethod("getPid").apply { isAccessible=true },
-                    type.getDeclaredMethod("withPackageName",String::class.java).apply { isAccessible=true })
+                return resolve(Class.forName("android.content.AttributionSource"), Build.VERSION.SDK_INT)
+            }
+            // Parameterized only for signature fixtures; production always resolves the platform class.
+            internal fun resolve(type: Class<*>, sdk: Int): SourceMethods {
+                check(sdk >= 31) { "AttributionSource requires API31" }
+                val state = type.getDeclaredMethod("asState").apply { isAccessible = true }
+                val stateType = state.returnType
+                check(Parcelable::class.java.isAssignableFrom(stateType)) { "Attribution state is not Parcelable" }
+                fun field(name: String, expected: Class<*>) = stateType.getField(name).apply {
+                    check(this.type == expected) { "Unsupported attribution state field: $name" }
+                    isAccessible = true
+                }
+                val creator = stateType.getField("CREATOR").get(null) as? Parcelable.Creator<*>
+                    ?: error("Missing attribution state creator")
+                return SourceMethods(type, state, stateType, field("packageName", String::class.java),
+                    field("uid", Int::class.javaPrimitiveType!!), field("pid", Int::class.javaPrimitiveType!!),
+                    creator, type.getDeclaredConstructor(stateType).apply { isAccessible = true }, sdk)
             }
         }
     }
+    // Before API34, normal platform-created sources carry the unspecified PID (-1). The caller's
+    // live session, real process UID/PID, logical package, authority and user remain independently checked.
+    internal fun acceptsPid(sourcePid: Int, processPid: Int, sdk: Int): Boolean =
+        sourcePid == processPid || (sdk in 31..33 && sourcePid == -1)
     internal fun mapped(source: Any?, authority: Any?, method: Any?, identity: GuestProcesses.Identity,
                         extras: Bundle? = null): Any? = SourceMethods.read().mapped(source,authority,method,identity,extras)
 

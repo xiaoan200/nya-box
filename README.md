@@ -3,7 +3,7 @@
   <h3 align="center">Ciallo～(∠・ω< )⌒★</h3>
 # 喵盒
 
-免 Root Android 应用容器。当前版本 **1.0.0（80）**，包名 `io.box.nya`。
+免 Root Android 应用容器。当前版本 **1.0.0（82）**，包名 `io.box.nya`。
 
 ## 使用
 
