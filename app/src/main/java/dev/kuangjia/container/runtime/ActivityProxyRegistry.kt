@@ -39,7 +39,8 @@ object ActivityProxyRegistry {
         val declared = GuestProcesses.activity(GuestRuntime.info, component.className)
         GuestProcesses.requireLocal(declared, identity.processName)
         val target = targetInfo(GuestRuntime.info, declared)
-        check(declared.enabled && declared.applicationInfo.enabled && target.enabled && target.applicationInfo.enabled) { "Guest Activity is disabled" }
+        // An enabled activity-alias may intentionally target a disabled Activity; the alias is the launcher gate.
+        check(declared.enabled && declared.applicationInfo.enabled) { "Guest Activity is disabled" }
         val bucket = bucket(target)
         val mode = mode(target)
         requireSupported(declared, intent)
@@ -141,7 +142,8 @@ object ActivityProxyRegistry {
         val declared = GuestProcesses.activity(info, envelope.component)
         GuestProcesses.requireLocal(declared, process)
         val target = targetInfo(info, declared)
-        check(declared.enabled && declared.applicationInfo.enabled && target.enabled && target.applicationInfo.enabled) { "Guest Activity is disabled" }
+        // An enabled activity-alias may intentionally target a disabled Activity; the alias is the launcher gate.
+        check(declared.enabled && declared.applicationInfo.enabled) { "Guest Activity is disabled" }
         requireSupported(declared, envelope.original)
         requireSupported(target, envelope.original)
         return Resolved(envelope, declared, target.name,
