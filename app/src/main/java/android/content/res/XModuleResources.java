@@ -4,8 +4,11 @@ public class XModuleResources extends Resources {
     public static XModuleResources createInstance(String path,XResources original){
         try {
             AssetManager a=AssetManager.class.getDeclaredConstructor().newInstance();
-            int cookie=(Integer)AssetManager.class.getDeclaredMethod("addAssetPath",String.class).invoke(a,path);
-            if(cookie==0)throw new IllegalArgumentException("Cannot load module resources: "+path);
+            java.lang.reflect.Method add=AssetManager.class.getDeclaredMethod("addAssetPath",String.class);
+            if ((Integer)add.invoke(a,path)==0) throw new IllegalArgumentException("Cannot load module resources: "+path);
+            for (String part : dev.kuangjia.container.runtime.GuestRuntime.moduleResourceSplits(path)) {
+                if ((Integer)add.invoke(a,part)==0) throw new IllegalArgumentException("Cannot load module split: "+part);
+            }
             return new XModuleResources(a,original==null?Resources.getSystem():original);
         }catch(ReflectiveOperationException e){throw new IllegalStateException("Module resources unavailable",e);}
     }

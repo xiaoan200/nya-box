@@ -39,59 +39,82 @@ internal object NativeLibraryCache {
     fun isExtractedCacheName(name: String): Boolean = name == VERIFIED || isLibraryName(name) ||
         (name.endsWith(".part") && isLibraryName(name.removeSuffix(".part"))) || partName.matches(name)
 
-    // This is a free-space preflight. The write is still authoritative, and launch must not
-    // trigger cache eviction via StorageManager.getAllocatableBytes.
+    private data class Library(val apk: File, val entry: ZipEntry, val name: String)
+
+    private fun content(lib: Library): ByteArray = ZipFile(lib.apk).use { zip ->
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val sink = object : OutputStream() {
+            override fun write(b: Int) = digest.update(b.toByte())
+            override fun write(b: ByteArray, off: Int, len: Int) = digest.update(b, off, len)
+        }
+        zip.getInputStream(lib.entry).use { copy(it, sink, lib.entry, ByteArray(BUFFER_BYTES)) }
+        digest.digest()
+    }
+
+    private fun libraries(apks: List<File>, abi: String): List<Library> {
+        val prefix = "lib/$abi/"
+        val result = linkedMapOf<String, Library>()
+        for (apk in apks) ZipFile(apk).use { zip ->
+            val local = hashSetOf<String>()
+            for (entry in zip.entries()) {
+                if (entry.isDirectory || !entry.name.startsWith(prefix)) continue
+                val name = entry.name.removePrefix(prefix)
+                require(isLibraryName(name)) { "Invalid native entry: ${entry.name}" }
+                require(local.add(name)) { "Duplicate native library names in the APK: $name" }
+                require(NativeLibraryPolicy.acceptsDeclaredSize(entry.name, entry.size)) {
+                    "Native library rejected for size: ${entry.name} size=${entry.size} limit=${NativeLibraryPolicy.MAX_LIBRARY_BYTES}"
+                }
+                val lib = Library(apk, entry, name)
+                val existing = result[name]
+                if (existing == null) result[name] = lib
+                else require(existing.entry.size == entry.size && existing.entry.crc == entry.crc &&
+                    content(existing).contentEquals(content(lib))) { "同名原生库内容冲突：$name (${existing.apk.name}, ${apk.name})" }
+            }
+        }
+        return result.values.toList()
+    }
+
     @Suppress("UsableSpace")
-    fun extract(data: File, apk: File, sha256: String, abi: String): File = synchronized(extractLock) {
+    fun preflight(apks: List<File>, abi: String, root: File) {
+        val needed = libraries(apks, abi).sumOf { it.entry.size.coerceAtLeast(0) }
+        val available = root.usableSpace
+        require(available <= 0 || needed <= available) { "原生库空间不足：需要 $needed 字节，可用 $available 字节" }
+    }
+
+    fun extract(data: File, apk: File, sha256: String, abi: String): File = extract(data, listOf(apk), sha256, abi)
+
+    // A single cache marker covers the union, never just the last split visited.
+    @Suppress("UsableSpace")
+    fun extract(data: File, apks: List<File>, sha256: String, abi: String): File = synchronized(extractLock) {
         val actual = directory(data, sha256, abi)
         val started = SystemClock.elapsedRealtime()
+        val entries = libraries(apks, abi)
         prepareDirectories(data, actual)
         val verified = readVerified(actual)
-        var files = 0
         var bytes = 0L
-        var fullChecks = 0
         var statChecks = 0
         val buffer = ByteArray(BUFFER_BYTES)
-        ZipFile(apk).use { zip ->
-            val prefix = "lib/$abi/"
-            val entries = zip.entries().asSequence()
-                .filter { !it.isDirectory && it.name.startsWith(prefix) }
-                .map { entry ->
-                    val name = entry.name.removePrefix(prefix)
-                    require(isLibraryName(name)) { "Invalid native entry: ${entry.name}" }
-                    require(NativeLibraryPolicy.acceptsDeclaredSize(entry.name, entry.size)) {
-                        "Native library rejected for size: ${entry.name} size=${entry.size} limit=${NativeLibraryPolicy.MAX_LIBRARY_BYTES}"
-                    }
-                    entry to File(actual, name)
-                }.toList()
-            require(entries.map { it.second.name }.toSet().size == entries.size) { "Duplicate native library names in the APK" }
-            // A completed extraction is recorded with each file's size/mtime. Re-reading every
-            // .so for CRC made large Unity games spend seconds here on every launch; a stat match
-            // is enough until the file changes, and any mismatch falls back to the full check.
-            val rebuild = entries.filterNot { (entry, file) ->
-                if (matchesVerified(file, entry, verified)) {
-                    statChecks++
-                    ensureReadOnly(file)
-                    true
-                } else {
-                    fullChecks++
-                    valid(file, entry, buffer)
-                }
-            }
-            val needed = rebuild.sumOf { (entry, _) -> entry.size.coerceAtLeast(0) }
-            val usable = data.usableSpace
-            if (usable > 0) require(needed <= usable) {
-                "Not enough space for native libraries: need=$needed usable=$usable"
-            }
-            rebuild.forEach { (entry, file) ->
-                bytes += rebuild(zip, entry, file, buffer)
-                files++
-            }
-            if (files > 0 || fullChecks > 0) writeVerified(actual, entries.map { it.second })
-            RuntimeLog.line("NATIVE_CACHE_READY digest=${sha256.take(12)} abi=$abi entries=${entries.size} " +
-                "rebuilt=$files fullChecks=$fullChecks statChecks=$statChecks bytes=$bytes elapsedMs=${SystemClock.elapsedRealtime() - started}")
+        val rebuild = entries.filterNot { lib ->
+            val file = File(actual, lib.name)
+            if (matchesVerified(file, lib.entry, verified)) {
+                statChecks++
+                ensureReadOnly(file)
+                true
+            } else valid(file, lib.entry, buffer)
         }
-        if (files > 0) RuntimeLog.line("NATIVE_EXTRACT digest=${sha256.take(12)} abi=$abi files=$files bytes=$bytes elapsedMs=${SystemClock.elapsedRealtime() - started} directory=${actual.path}")
+        val needed = rebuild.sumOf { it.entry.size.coerceAtLeast(0) }
+        val usable = data.usableSpace
+        if (usable > 0) require(needed <= usable) { "Not enough space for native libraries: need=$needed usable=$usable" }
+        for ((apk, group) in rebuild.groupBy { it.apk }) ZipFile(apk).use { zip ->
+            for (lib in group) bytes += rebuild(zip, lib.entry, File(actual, lib.name), buffer)
+        }
+        val fullChecks = entries.size - statChecks
+        if (fullChecks > 0) writeVerified(actual, entries.map { File(actual, it.name) })
+        runCatching {
+            RuntimeLog.line("NATIVE_CACHE_READY digest=${sha256.take(12)} abi=$abi entries=${entries.size} " +
+                "rebuilt=${rebuild.size} fullChecks=$fullChecks statChecks=$statChecks bytes=$bytes elapsedMs=${SystemClock.elapsedRealtime() - started}")
+            if (rebuild.isNotEmpty()) RuntimeLog.line("NATIVE_EXTRACT digest=${sha256.take(12)} abi=$abi files=${rebuild.size} bytes=$bytes directory=${actual.path}")
+        }
         actual
     }
 
@@ -122,7 +145,7 @@ internal object NativeLibraryCache {
         val record = verified[file.name]
         val path = file.toPath()
         record != null && entry.size >= 0 && Files.exists(path, NOFOLLOW_LINKS) &&
-            Files.isRegularFile(path, NOFOLLOW_LINKS) && Files.size(path) == record.first &&
+            Files.isRegularFile(path, NOFOLLOW_LINKS) && entry.size == record.first && Files.size(path) == record.first &&
             Files.getLastModifiedTime(path).toMillis() == record.second
     } catch (_: Exception) { false }
 

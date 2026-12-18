@@ -7,6 +7,7 @@ import android.view.ViewGroup
 import de.robv.android.xposed.*
 import de.robv.android.xposed.callbacks.*
 import dev.kuangjia.container.hook.HookEngine
+import dev.kuangjia.container.store.snapshot
 import io.github.libxposed.api.XposedInterface
 
 /** Process-local module callbacks; never injected into the real zygote or system server. */
@@ -24,7 +25,7 @@ object LegacyModules {
         }) }
         if (module is IXposedHookLoadPackage) ModuleInitialization.run(packageName, type.name, "handleLoadPackage") { module.handleLoadPackage(XC_LoadPackage.LoadPackageParam(XposedBridge.CopyOnWriteSortedSet()).apply {
             this.packageName = GuestRuntime.info.packageName; processName = GuestRuntime.processName
-            classLoader = GuestRuntime.loader; appInfo = GuestRuntime.info.applicationInfo; isFirstApplication = true
+            classLoader = GuestRuntime.loader; appInfo = GuestRuntime.info.applicationInfo!!.snapshot(); isFirstApplication = true
         }) }
         if (module is IXposedHookInitPackageResources) ModuleInitialization.run(packageName, type.name, "handleInitPackageResources") {
             installLayoutCallback()

@@ -42,6 +42,11 @@ object GuestRuntime {
     private var installed = false
     private var initFailure: Throwable? = null
     private lateinit var providerMetadata: ProviderMetadata
+    private val moduleSplits = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+    @JvmStatic fun moduleResourceSplits(path: String): Array<String> {
+        if (moduleSplits.isEmpty()) return emptyArray()
+        return moduleSplits[File(path).canonicalPath].orEmpty().toTypedArray()
+    }
     private val providers = mutableMapOf<ComponentName, ContentProvider>()
     private val modules = java.util.concurrent.CopyOnWriteArrayList<XposedModule>()
     private val modulePackages = java.util.IdentityHashMap<XposedModule, String>()
@@ -77,7 +82,7 @@ object GuestRuntime {
     private val api100Loader by lazy { Api100ClassLoader.create(host, bridgeLoader) }
     private val bridgeLoader by lazy { HostBridgeClassLoader(host.classLoader) }
     private fun appInfo(record: PackageRecord): ApplicationInfo =
-        appInfo(record, PackageStore(host).parse(File(record.apk)).applicationInfo ?: error("Missing applicationInfo"))
+        appInfo(record, PackageStore(host).parse(record).applicationInfo ?: error("Missing applicationInfo"))
 
     /**
      * Applies the container's runtime paths to an already-parsed [ApplicationInfo].
@@ -88,13 +93,18 @@ object GuestRuntime {
      * parse now happens once per launch; callers that only have a record use the overload above.
      */
     private fun appInfo(record: PackageRecord, parsed: ApplicationInfo): ApplicationInfo {
-        val apk = RuntimeApkPath.resolve(File(record.apk), File(host.applicationInfo.dataDir), host.packageName, Process.myUid())
+        val files = record.files.map { RuntimeApkPath.resolve(it, File(host.applicationInfo.dataDir), host.packageName, Process.myUid()) }
+        val apk = files.first()
         val data = File(host.filesDir, "guests/${record.name}")
         val abi = NativeBridge.processAbi()
         require(record.abis.isEmpty() || abi in record.abis) { "Native ABI mismatch: process=$abi, APK=${record.abis}" }
-        val actual = extractNativeLibraries(data, File(record.apk), record.sha256, abi)
+        val actual = NativeLibraryCache.extract(data, record.files, record.setId, abi)
         return parsed.apply {
             sourceDir = apk.path; publicSourceDir = apk.path; dataDir = data.path
+            if (files.size > 1) {
+                splitSourceDirs = files.drop(1).map { it.path }.toTypedArray()
+                splitPublicSourceDirs = splitSourceDirs!!.clone()
+            }
             nativeLibraryDir = actual.path; uid = Process.myUid()
         }
     }
@@ -104,7 +114,7 @@ object GuestRuntime {
     fun nativeDirectory(data: File, sha256: String, abi: String): File =
         NativeLibraryCache.directory(data, sha256, abi)
     private fun packageInfo(record: PackageRecord): PackageInfo {
-        val parsed = PackageStore(host).parse(File(record.apk))
+        val parsed = PackageStore(host).parse(record)
         val ai = appInfo(record, parsed.applicationInfo ?: error("Missing applicationInfo"))
         parsed.applicationInfo = ai
         parsed.activities.orEmpty().forEach { it.applicationInfo = ai }
@@ -166,6 +176,7 @@ object GuestRuntime {
             enter("PACKAGE_SETUP")
             info = packageInfo(record)
             val ai = info.applicationInfo!!
+            runCatching { RuntimeLog.line("APK_SET_READY package=$name setId=${record.setId} parts=${record.files.size} splits=${ai.splitNames.orEmpty().joinToString()}") }
             val logicalProcess = GuestProcesses.initial(info, entry)
             check(expectedProcess == null || expectedProcess == logicalProcess) { "Restored guest process identity changed: expected=$expectedProcess declared=$logicalProcess" }
             ActivityProxyRegistry.validatePreparation(info, purpose, entry, logicalProcess)
@@ -183,12 +194,17 @@ object GuestRuntime {
             RuntimeLog.line("GUEST_PROCESS package=$name default=${GuestProcesses.application(ai)} logical=$processName entry=$entry physical=${GuestProcesses.physicalProcessName} pid=${Process.myPid()}")
             enter("PACKAGE_RUNTIME")
             val assets = AssetManager::class.java.getDeclaredConstructor().newInstance()
-            val cookie = AssetManager::class.java.getDeclaredMethod("addAssetPath", String::class.java).invoke(assets, ai.sourceDir) as Int
-            check(cookie != 0) { "Guest resources could not be loaded" }
+            val add = AssetManager::class.java.getDeclaredMethod("addAssetPath", String::class.java)
+            val cookies = ai.apkFiles().map { file ->
+                val cookie = add.invoke(assets, file.path) as Int
+                check(cookie > 0) { "无法加载资源：${file.name}" }
+                cookie
+            }
+            check(cookies.distinct().size == cookies.size) { "重复的 APK 资源路径" }
             val legacySelected = purpose == LaunchPurpose.APPLICATION && store.list().any { r -> r.module?.let { it.family == InterfaceFamily.LEGACY && acceptsModule(r, name) } == true }
             resources = if (legacySelected) android.content.res.XResources(assets, host.resources.displayMetrics, host.resources.configuration, ai.sourceDir, name)
                 else Resources(assets, host.resources.displayMetrics, host.resources.configuration)
-            initialLoader = DexClassLoader(readOnlyDex(ai.sourceDir, "guest"), File(ai.dataDir, "code_cache").apply { mkdirs() }.path, ai.nativeLibraryDir, bridgeLoader)
+            initialLoader = DexClassLoader(dexPath(ai, "guest"), File(ai.dataDir, "code_cache").apply { mkdirs() }.path, ai.nativeLibraryDir, bridgeLoader)
             enter("THREAD_CONTEXT")
             // LoadedApk sets this before creating Application; SPI lookup and new threads use it.
             val threadBinding = GuestThreadContext(Looper.getMainLooper().thread)
@@ -202,7 +218,7 @@ object GuestRuntime {
             enter("STORAGE_VOLUMES")
             GuestStorageVolumes.install(File(ai.dataDir))
             enter("DOWNLOAD_ADAPTER")
-            DownloadRuntime.install(host, context, record.sha256, cookie)
+            DownloadRuntime.install(host, context, record.setId, cookies)
             enter("NETWORK_POLICY")
             GuestNetworkPolicy.install(context)
             NetworkDiagnostics.install(host,ai)
@@ -260,6 +276,7 @@ object GuestRuntime {
             }
             api100Frameworks.forEach { try { it.rollback() } catch (cleanup: Throwable) { original.addSuppressed(cleanup) } }
             api100Frameworks.clear()
+            moduleSplits.clear()
             try { LegacyModules.clear() } catch (cleanup: Throwable) { original.addSuppressed(cleanup) }
             frameworks.clear(); modules.clear(); modulePackages.clear(); providers.clear()
             try { DownloadRuntime.clear() } catch (cleanup: Throwable) { original.addSuppressed(cleanup) }
@@ -282,20 +299,23 @@ object GuestRuntime {
      * but a package file replaced by hand keeps its own mode; normalize it before the platform
      * reports a bare "Writable dex file" SecurityException.
      */
-    private fun readOnlyDex(path: String, role: String): String {
-        val file = File(path)
+    private fun dexPath(ai: ApplicationInfo, role: String): String = ai.apkFiles().joinToString(File.pathSeparator) { file ->
+        val path = file.path
         if (file.canWrite() && file.setReadOnly())
             RuntimeLog.line("DEX_FILE_READ_ONLY_REPAIRED role=$role path=$path writable=${file.canWrite()}")
         check(!file.canWrite()) { "$role APK 可写，系统会拒绝 DexClassLoader：$path" }
-        return path
+        path
     }
     private fun loadModules(records: List<PackageRecord>, target: String) {
         records.filter { acceptsModule(it, target) }.forEach { record ->
             val entryNames = record.module!!.entries.joinToString(",")
             val moduleInfo = ModuleInitialization.run(record.name, entryNames, "APK_SETUP") { appInfo(record) }
+            if (record.module!!.family == InterfaceFamily.LEGACY) {
+                moduleInfo.splitSourceDirs?.let { moduleSplits[File(moduleInfo.sourceDir).canonicalPath] = it.toList() }
+            }
             val moduleParent = if (record.module!!.targetApi == 100) api100Loader else if (record.module.targetApi == 102) HostBridgeClassLoader(host.classLoader, true) else bridgeLoader
             val cl = ModuleInitialization.run(record.name, entryNames, "CLASS_LOADER") {
-                DexClassLoader(readOnlyDex(moduleInfo.sourceDir, "module:${record.name}"), File(moduleInfo.dataDir, "code_cache").apply { mkdirs() }.path, moduleInfo.nativeLibraryDir, moduleParent)
+                DexClassLoader(dexPath(moduleInfo, "module:${record.name}"), File(moduleInfo.dataDir, "code_cache").apply { mkdirs() }.path, moduleInfo.nativeLibraryDir, moduleParent)
             }
             HostBridgeClassLoader.logPolicy(record.name, "module", record.module.targetApi)
             RuntimeLog.line("NATIVE_SEARCH_PATH package=${record.name} abi=${NativeBridge.processAbi()} directory=${moduleInfo.nativeLibraryDir}")
@@ -332,7 +352,7 @@ object GuestRuntime {
                     throw ModuleInitialization.failure(record.name, entry, "onPackageLoaded", UnsupportedOperationException("此模块依赖 Android 10+ 的 onPackageLoaded 回调；Android 9 尚不兼容"))
                 }
                 synchronized(modules) { if (!detached.get()) { modules.add(module); modulePackages[module] = record.name } }
-                RuntimeLog.line("MODULE_CALLBACK_COMPLETE package=${record.name} version=${record.version} sha256=${record.sha256} entry=$entry api=${record.module.targetApi} callbacks=${if (Build.VERSION.SDK_INT >= 29) "onModuleLoaded,onPackageLoaded" else "onModuleLoaded"} nativeAndMenu=unverified")
+                RuntimeLog.line("MODULE_CALLBACK_COMPLETE package=${record.name} version=${record.version} sha256=${record.sha256} setId=${record.setId} entry=$entry api=${record.module.targetApi} callbacks=${if (Build.VERSION.SDK_INT >= 29) "onModuleLoaded,onPackageLoaded" else "onModuleLoaded"} nativeAndMenu=unverified")
             }
         }
     }
@@ -341,7 +361,7 @@ object GuestRuntime {
         record.module?.let { ModulePolicy.accepts(it, record.enabled, record.selected, target) } == true
     private fun readyParam(name: String) = object : PackageReadyParam {
         override fun getPackageName() = name
-        override fun getApplicationInfo() = info.applicationInfo!!
+        override fun getApplicationInfo() = info.applicationInfo!!.snapshot()
         override fun isFirstPackage() = true
         override fun getDefaultClassLoader() = loader
         override fun getClassLoader() = loader
@@ -388,7 +408,7 @@ object GuestRuntime {
                 val pkg = when (first) { is String -> first; is ComponentName -> first.packageName; else -> null }
                 val record = records[pkg]
                 if (record == null) chain.proceed() else when (method.name) {
-                    "getApplicationInfo" -> if (pkg == active) ApplicationInfo(info.applicationInfo) else appInfo(record)
+                    "getApplicationInfo" -> if (pkg == active) checkNotNull(info.applicationInfo).snapshot() else appInfo(record)
                     "getPackageInfo" -> {
                         val raw=chain.args.getOrNull(1)
                         val flags=when { raw is Number -> raw.toLong(); Build.VERSION.SDK_INT>=33 && raw is PackageManager.PackageInfoFlags -> raw.value; else -> 0L }
@@ -424,7 +444,7 @@ object GuestRuntime {
     fun launchIntent(): Intent {
         val chosen=initialEntry ?: selectLaunchEntry(info.packageName,launchPurpose)
         RuntimeLog.line("LAUNCH_ENTRY package=${info.packageName} component=$chosen")
-        val settingsEntry=launchPurpose == LaunchPurpose.MODULE_SETTINGS && LauncherCatalog.inspect(File(info.applicationInfo!!.sourceDir),info.activities.orEmpty(),resources,LauncherCatalog.MODULE_SETTINGS).entries.any { it.name==chosen }
+        val settingsEntry=launchPurpose == LaunchPurpose.MODULE_SETTINGS && LauncherCatalog.inspect(info.applicationInfo!!.apkFiles(),info.activities.orEmpty(),resources,LauncherCatalog.MODULE_SETTINGS).entries.any { it.name==chosen }
         return Intent(Intent.ACTION_MAIN).addCategory(if(settingsEntry) LauncherCatalog.MODULE_SETTINGS else Intent.CATEGORY_LAUNCHER)
             .setComponent(ComponentName(info.packageName, chosen)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }

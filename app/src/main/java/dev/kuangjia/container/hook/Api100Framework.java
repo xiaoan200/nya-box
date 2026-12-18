@@ -1,6 +1,7 @@
 package dev.kuangjia.container.hook;
 
 import android.content.pm.ApplicationInfo;
+import dev.kuangjia.container.store.ApkSetKt;
 import java.lang.annotation.Annotation;
 import java.lang.reflect.*;
 import java.util.*;
@@ -40,7 +41,7 @@ public final class Api100Framework {
         Object param=proxy(pkg,(p,m,a)->{
             switch(m.getName()) {
                 case "getPackageName":return target;
-                case "getApplicationInfo":return new ApplicationInfo(targetInfo);
+                case "getApplicationInfo":return ApkSetKt.snapshot(targetInfo);
                 case "getDefaultClassLoader":case "getClassLoader":return targetLoader;
                 case "isFirstPackage":return true;
                 default:throw unsupported(m.getName());
@@ -55,7 +56,7 @@ public final class Api100Framework {
             case "getFrameworkVersion":return dev.kuangjia.container.BuildConfig.VERSION_NAME;
             case "getFrameworkVersionCode":return (long)dev.kuangjia.container.BuildConfig.VERSION_CODE;
             case "getFrameworkPrivilege":return 2;
-            case "getApplicationInfo":return new ApplicationInfo(module);
+            case "getApplicationInfo":return ApkSetKt.snapshot(module);
             case "deoptimize":return NativeBridge.deoptimize((Executable)a[0]);
             case "invokeOrigin":return HookEngine.invokeOriginal((Method)a[0],a[1],(Object[])a[2]);
             case "log":android.util.Log.i("KuangjiaAPI100",String.valueOf(a[0]),a.length>1?(Throwable)a[1]:null);return null;

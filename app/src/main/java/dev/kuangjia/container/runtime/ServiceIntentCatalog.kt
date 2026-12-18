@@ -41,6 +41,16 @@ internal class ServiceIntentCatalog private constructor(private val filters: Map
         private val NAME = setOf("name")
         private val DATA = setOf("mimeType", "scheme", "host", "port", "path", "pathPrefix", "pathPattern")
 
+        fun read(resources: Resources, cookies: List<Int>, packageName: String): ServiceIntentCatalog {
+            val merged = linkedMapOf<String, List<IntentFilter>>()
+            for (cookie in cookies) {
+                for ((name, filters) in read(resources, cookie, packageName).filters) {
+                    require(merged.put(name, filters) == null) { "Duplicate Service declaration across splits: $name" }
+                }
+            }
+            return ServiceIntentCatalog(merged)
+        }
+
         fun read(resources: Resources, cookie: Int, packageName: String): ServiceIntentCatalog {
             check(cookie > 0) { "No APK cookie for Service manifest" }
             return resources.assets.openXmlResourceParser(cookie, "AndroidManifest.xml").use { xml ->

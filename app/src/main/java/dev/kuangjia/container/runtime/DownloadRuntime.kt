@@ -18,10 +18,10 @@ internal object DownloadRuntime {
     fun current(): Session? = session?.takeIf { it.active && GuestProcesses.currentIdentityOrNull() === it.identity }
     fun requireSession(): Session = checkNotNull(current()) { "Download/service session is not active; restart guest" }
 
-    @Synchronized fun install(host: Context, guest: Context, apkSha256: String, apkCookie: Int) {
+    @Synchronized fun install(host: Context, guest: Context, apkSha256: String, apkCookies: List<Int>) {
         val identity = checkNotNull(GuestProcesses.currentIdentityOrNull()) { "Download adapter requires guest identity" }
         session?.let { check(it.active && it.identity === identity && it.apkSha256 == apkSha256) { "Download session cannot change" }; return }
-        val next = Session(identity, host, guest, apkSha256 = apkSha256, apkCookie = apkCookie)
+        val next = Session(identity, host, guest, apkSha256 = apkSha256, apkCookies = apkCookies)
         next.install { method, hook -> HookEngine.builder(method, next).setExceptionMode(ExceptionMode.PASSTHROUGH).intercept(hook) }
         session = next
     }
@@ -33,13 +33,13 @@ internal object DownloadRuntime {
 
     class Session(val identity: GuestProcesses.Identity, host: Context, private val guest: Context,
                   private val currentIdentity: () -> GuestProcesses.Identity? = GuestProcesses::currentIdentityOrNull,
-                  val diagnostic: Diagnostics = Diagnostics(), val apkSha256: String, apkCookie: Int? = null) {
+                  val diagnostic: Diagnostics = Diagnostics(), val apkSha256: String, apkCookies: List<Int> = emptyList()) {
         val serviceDispatchId = UUID.randomUUID().toString()
         val ordinarySlots = ServiceProxySlots(ServiceProxySlots.file(host))
         val services = GuestServices.Registry(identity)
         val serviceIntents = try {
-            Result.success(if (apkCookie == null) ServiceIntentCatalog.EMPTY
-                else ServiceIntentCatalog.read(guest.resources, apkCookie, identity.packageName))
+            Result.success(if (apkCookies.isEmpty()) ServiceIntentCatalog.EMPTY
+                else ServiceIntentCatalog.read(guest.resources, apkCookies, identity.packageName))
         } catch (failure: Exception) {
             // The parsing failure belongs only to guest-scoped implicit requests.
             diagnostic.failure("SERVICE_MANIFEST", failure)

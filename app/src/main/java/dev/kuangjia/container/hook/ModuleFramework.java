@@ -2,6 +2,7 @@ package dev.kuangjia.container.hook;
 
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
+import dev.kuangjia.container.store.ApkSetKt;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
 import io.github.libxposed.api.XposedInterface;
@@ -58,7 +59,7 @@ public final class ModuleFramework implements XposedInterface {
     public void log(int priority, String tag, String message, Throwable t) {
         log(priority, tag, message + (t == null ? "" : "\n" + Log.getStackTraceString(t)));
     }
-    public ApplicationInfo getModuleApplicationInfo() { return new ApplicationInfo(module); }
+    public ApplicationInfo getModuleApplicationInfo() { return ApkSetKt.snapshot(module); }
     public SharedPreferences getRemotePreferences(String group) { throw unsupported("remote preferences"); }
     public String[] listRemoteFiles() { throw unsupported("remote files"); }
     public ParcelFileDescriptor openRemoteFile(String name) { throw unsupported("remote files"); }

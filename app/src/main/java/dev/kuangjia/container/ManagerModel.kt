@@ -15,9 +15,6 @@ import java.util.concurrent.Executors
 data class ManagerItem(val record: PackageRecord, val title: String, val icon: Drawable?, val entry: String)
 data class EntryChoice(val name: String, val labels: List<String>, val components: List<String>, val purpose: LaunchPurpose = LaunchPurpose.APPLICATION)
 
-internal fun <T> importApkSource(open: () -> java.io.InputStream, stop: () -> Unit, consume: (java.io.InputStream) -> T): T =
-    open().use { input -> stop(); consume(input) }
-
 /** Owns operations across Activity recreation. Never retains an Activity or a View. */
 class ManagerModel(app: Application) : AndroidViewModel(app) {
     private companion object {
@@ -70,7 +67,7 @@ class ManagerModel(app: Application) : AndroidViewModel(app) {
     private fun publishItems(rows: List<ManagerItem>) {
         val previous=items.associateBy { it.record.name }
         items=rows.map { row ->
-            previous[row.record.name]?.takeIf { it.record.sha256==row.record.sha256 && it.record.apk==row.record.apk }
+            previous[row.record.name]?.takeIf { it.record.setId==row.record.setId && it.record.apk==row.record.apk }
                 ?.let { old -> row.copy(title=old.title,icon=old.icon,entry=if(row.record.module==null) old.entry else row.entry) } ?: row
         }
         itemsLoaded=true; itemsFailed=false
@@ -88,7 +85,7 @@ class ManagerModel(app: Application) : AndroidViewModel(app) {
                 }
                 post {
                     if(generation!=inventoryGeneration) return@post
-                    val index=items.indexOfFirst { it.record.name==record.name && it.record.sha256==record.sha256 && it.record.apk==record.apk }
+                    val index=items.indexOfFirst { it.record.name==record.name && it.record.setId==record.setId && it.record.apk==record.apk }
                     if(index<0) return@post
                     val current=items[index]
                     val updated=current.copy(title=details.title,icon=details.icon,entry=details.entry.takeIf { current.record.module==null } ?: current.entry)
@@ -145,12 +142,17 @@ class ManagerModel(app: Application) : AndroidViewModel(app) {
         RuntimeLog.line("HOME_PROCESS_UNAVAILABLE type=${failure.javaClass.name}")
         ManagerRunState()
     }
-    fun importApk(uri: Uri) = importSource { context.contentResolver.openInputStream(uri) ?: error("无法读取 APK") }
-    private fun importSource(open: () -> java.io.InputStream) = operation("正在导入 APK…") {
-        val record = importApkSource(open, ::stopGuest, store::importApk)
+    fun importApks(uris: List<Uri>) = importSource {
+        require(uris.size in 1..ApkSet.MAX_PARTS) { "每次最多选择 ${ApkSet.MAX_PARTS} 个 APK 或一个归档" }
+        require(uris.distinct().size == uris.size) { "重复选择了同一文件" }
+        ImportSource(uris.map { uri -> { context.contentResolver.openInputStream(uri) ?: error("无法读取所选安装包或归档") } },
+            progress = { status -> post { message = status; notifyUi() } })
+    }
+    private fun importSource(open: () -> ImportSource) = operation("正在读取、解包并校验安装包…") {
+        val record = store.importSet(open(), ::stopGuest)
         val cleanup = store.lastImportCleanup + cleanupStoppedArtifacts()
         post { page=ManagerPage.imported(record.module!=null) }
-        "已导入 ${record.name}" + (if(record.module!=null) "；请检查开关和作用域" else "") +
+        "已导入 ${record.name}（${record.files.size} 个 APK）" + (if(record.module!=null) "；请检查开关和作用域" else "") +
             "；" + cleanup.summary()
     }
     internal fun showInstalledApps() {
@@ -176,7 +178,7 @@ class ManagerModel(app: Application) : AndroidViewModel(app) {
         installedApps.query = query; installedApps.showSystem = showSystem; notifyUi()
     }
     internal fun importInstalledApk(selected: InstalledApk) {
-        if (busy || cleared || !installedApps.isOpen || installedApps.loading || selected.split) return
+        if (busy || cleared || !installedApps.isOpen || installedApps.loading || !selected.supported) return
         // Publish the closed picker together with operation's busy state before any APK I/O.
         installedApps.close()
         importSource { InstalledApks.open(context, selected) }
@@ -226,13 +228,13 @@ class ManagerModel(app: Application) : AndroidViewModel(app) {
         }
     }
     /** The guest process hosts one prepared identity; only a matching session may be reused. */
-    private fun sameGuestRunning(name: String,purpose: LaunchPurpose): Boolean {
+    private fun sameGuestRunning(name: String, purpose: LaunchPurpose, entry: String): Boolean {
         if(purpose!=LaunchPurpose.APPLICATION) return false
-        val alive=context.getSystemService(ActivityManager::class.java).runningAppProcesses.orEmpty()
-            .any { it.processName=="${context.packageName}:guest" && it.uid==Process.myUid() }
-        if(!alive) return false
-        val latest=runCatching { LaunchSessions.readLatestSnapshot(context) }.getOrNull()
-        return latest?.packageName==name && latest.purpose==LaunchPurpose.APPLICATION
+        val latest = runCatching { LaunchSessions.readLatestSnapshot(context) }.getOrNull() ?: return false
+        val alive = context.getSystemService(ActivityManager::class.java).runningAppProcesses.orEmpty()
+            .any { it.processName == "${context.packageName}:guest" && it.uid == Process.myUid() && it.pid == latest.pid }
+        return alive && latest.packageName == name && latest.purpose == LaunchPurpose.APPLICATION &&
+            latest.entry == entry && latest.runtimeId == store.runtimeId(name)
     }
     private fun stopGuest() {
         val targets=context.getSystemService(ActivityManager::class.java).runningAppProcesses.orEmpty()
@@ -286,7 +288,7 @@ class ManagerModel(app: Application) : AndroidViewModel(app) {
                     store.selectEntry(name,selected,purpose)
                     // Same app, same purpose, live process: GuestRuntime.prepare returns early and
                     // the parsed APK/native state stays warm. Killing here made every launch cold.
-                    if (!sameGuestRunning(name,purpose)) stopGuest()
+                    if (!sameGuestRunning(name, purpose, selected)) stopGuest()
                     val session=LaunchSessions.begin(context,name,selected,purpose)
                     post { bind(name,session,purpose,selected) }
                 }

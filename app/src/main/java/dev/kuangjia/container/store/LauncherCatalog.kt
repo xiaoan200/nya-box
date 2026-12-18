@@ -16,11 +16,20 @@ object LauncherCatalog {
     fun eligible(enabled: Boolean, appEnabled: Boolean, exported: Boolean) = enabled && appEnabled && exported
     fun retain(selected: String?, names: List<String>): String? = selected?.takeIf { it in names }
     @JvmOverloads fun list(file: File, activities: Array<out ActivityInfo>, resources: Resources? = null): List<LaunchEntry> = inspect(file, activities, resources).entries
-    @JvmOverloads fun inspect(file: File, activities: Array<out ActivityInfo>, resources: Resources?, category: String = "android.intent.category.LAUNCHER"): LauncherInspection {
-        val names = ZipFile(file).use { zip ->
-            val entry = zip.getEntry("AndroidManifest.xml") ?: error("Missing manifest")
-            require(entry.size in 8..(8 * 1024 * 1024)) { "Manifest too large" }
-            parseNames(zip.getInputStream(entry).use { it.readBytes() }, category) { resources?.getString(it) }
+    @JvmOverloads fun inspect(file: File, activities: Array<out ActivityInfo>, resources: Resources?, category: String = "android.intent.category.LAUNCHER") =
+        inspect(listOf(file), activities, resources, category)
+    internal fun inspect(files: List<File>, activities: Array<out ActivityInfo>, resources: Resources?, category: String = "android.intent.category.LAUNCHER"): LauncherInspection {
+        val names = files.flatMapTo(linkedSetOf()) { file ->
+            ZipFile(file).use { zip ->
+                val entry = zip.getEntry("AndroidManifest.xml") ?: error("Missing manifest: ${file.name}")
+                require(entry.size in 8..(8 * 1024 * 1024)) { "Manifest too large" }
+                val bytes = ByteArray(entry.size.toInt())
+                zip.getInputStream(entry).use { input ->
+                    java.io.DataInputStream(input).readFully(bytes)
+                    require(input.read() == -1) { "Invalid manifest length" }
+                }
+                parseNames(bytes, category) { resources?.getString(it) }
+            }
         }
         val declarations = ActivityDeclarations.unique(activities)
         val notes = names.map { name ->

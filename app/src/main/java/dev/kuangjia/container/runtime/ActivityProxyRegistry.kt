@@ -9,7 +9,7 @@ import dev.kuangjia.container.store.LaunchPurpose
 import dev.kuangjia.container.store.LauncherCatalog
 import dev.kuangjia.container.store.ActivityDeclarations
 import dev.kuangjia.container.store.ModulePolicy
-import java.io.File
+import dev.kuangjia.container.store.apkFiles
 
 /** One route/validation boundary for manager, SDK start calls and immutable Activity senders. */
 object ActivityProxyRegistry {
@@ -112,7 +112,7 @@ object ActivityProxyRegistry {
         val declaredEntry = GuestProcesses.activity(info, chosen)
         GuestProcesses.requireLocal(declaredEntry, process)
         check(declaredEntry.enabled && declaredEntry.applicationInfo.enabled && declaredEntry.exported) { "Restored Activity entry is disabled or not exported" }
-        val apk = File(checkNotNull(info.applicationInfo).sourceDir)
+        val apk = checkNotNull(info.applicationInfo).apkFiles()
         // Only inspect the category relevant to this purpose. MODULE_SETTINGS retains its existing
         // launcher fallback, with eligibility taken from the same parsed ActivityInfo snapshot.
         val entryResources = GuestRuntime.host.packageManager.getResourcesForApplication(info.applicationInfo!!)

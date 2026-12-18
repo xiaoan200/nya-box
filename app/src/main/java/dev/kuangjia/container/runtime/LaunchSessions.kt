@@ -27,7 +27,7 @@ object LaunchSessions {
     }
     /** Reads existing metadata only; opening the manager must never create or prepare a guest. */
     data class Snapshot(val id: String, val start: Long, val pid: Int?, val packageName: String,
-                        val purpose: dev.kuangjia.container.store.LaunchPurpose)
+                        val purpose: dev.kuangjia.container.store.LaunchPurpose, val entry: String = "", val runtimeId: String = "")
     fun readLatestSnapshot(context: Context): Snapshot? {
         val base = File(context.filesDir, "sessions")
         val latest = File(base, "latest")
@@ -40,13 +40,14 @@ object LaunchSessions {
         val pid = File(directory, "pid").takeIf { it.exists() }?.readText()?.trim()?.toInt()
         return Snapshot(id, metadata.getLong("start"), pid, metadata.getString("package"),
             dev.kuangjia.container.store.LaunchPurpose.valueOf(metadata.optString("purpose",
-                dev.kuangjia.container.store.LaunchPurpose.APPLICATION.name)))
+                dev.kuangjia.container.store.LaunchPurpose.APPLICATION.name)), metadata.optString("entry"), metadata.optString("runtimeId"))
     }
     @Synchronized @JvmOverloads fun begin(context: Context,pkg: String,entry: String,purpose: dev.kuangjia.container.store.LaunchPurpose = dev.kuangjia.container.store.LaunchPurpose.APPLICATION): String {
         val id=UUID.randomUUID().toString(); val record=PackageStore(context).find(pkg)
         val metadata=JSONObject().put("id",id).put("start",System.currentTimeMillis()).put("package",pkg).put("entry",entry)
             .put("purpose",purpose.name).put("container",BuildConfig.VERSION_NAME).put("containerCode",BuildConfig.VERSION_CODE)
             .put("gameVersion",record.version).put("gameSha256",record.sha256)
+            .put("gameSetId",record.setId).put("runtimeId",PackageStore(context).runtimeId(pkg))
         File(directory(context,id),"session.json").writeText(metadata.toString())
         File(root(context),"latest").writeText(id)
         RuntimeLog.session(context,id,"control")

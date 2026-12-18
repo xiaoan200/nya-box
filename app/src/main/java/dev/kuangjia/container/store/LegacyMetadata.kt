@@ -6,11 +6,13 @@ import org.xmlpull.v1.XmlPullParser
 /** Read the typed manifest attribute, not Bundle's ambiguous integer/resource representation. */
 object LegacyMetadata {
     const val LEVEL = 93
-    fun minimum(packageName: String, resources: Resources): Int =
-        resources.assets.openXmlResourceParser("AndroidManifest.xml").use { read(packageName,resources,it) }
-    fun read(packageName: String, resources: Resources, xml: android.content.res.XmlResourceParser): Int {
+    fun read(packageName: String, resources: Resources, xml: android.content.res.XmlResourceParser): Int =
+        declared(packageName, resources, xml) ?: 1
+
+    internal fun declared(packageName: String, resources: Resources, xml: android.content.res.XmlResourceParser): Int? {
         var declaration = "missing (default 1)"
         try {
+            var result: Int? = null
             var inApplication = false
             while (xml.next() != XmlPullParser.END_DOCUMENT) {
                 if (xml.eventType == XmlPullParser.START_TAG && xml.name == "application") inApplication = true
@@ -32,19 +34,36 @@ object LegacyMetadata {
                         val integer = xml.getAttributeIntValue(ANDROID, attribute, -1)
                         if (integer >= 0) integer.toString() else declaration
                     }
-                    return validate(packageName, declaration, value)
+                    val parsed = parseMinimum(value)
+                    require(result == null || result == parsed) { "最低版本声明冲突" }
+                    result = parsed
                 }
             }
-            return 1
+            return result
         } catch (e: Exception) {
-            throw IllegalArgumentException("Legacy 模块 $packageName xposedminversion=$declaration：${e.message}", e)
+            throw invalid(packageName, declaration, e)
         }
     }
-    fun validate(packageName: String, declaration: String, value: String): Int {
-        val minimum = value.trim().takeIf { it.matches(Regex("[0-9]+")) }?.toIntOrNull()
-            ?: throw IllegalArgumentException("$packageName 声明 $declaration 不是有效版本")
-        require(minimum in 1..LEVEL) { "$packageName 声明 $declaration；缺少 Legacy $minimum 接口等级支持，当前基础等级 $LEVEL（非完整系统框架）" }
+
+    fun validate(packageName: String, declaration: String, value: String): Int = try {
+        parseMinimum(value)
+    } catch (e: IllegalArgumentException) {
+        throw invalid(packageName, declaration, e)
+    }
+
+    private val version = Regex("([0-9]+)[+]?")
+    private fun parseMinimum(value: String): Int {
+        val digits = version.matchEntire(value.trim())?.groupValues?.get(1)
+            ?: throw IllegalArgumentException("最低版本格式无效，应为正整数或数字加一个 +")
+        val minimum = digits.toIntOrNull() ?: throw IllegalArgumentException("最低版本数值溢出")
+        require(minimum > 0) { "最低版本必须大于 0" }
+        require(minimum <= LEVEL) { "需要 Legacy $minimum，当前基础等级 $LEVEL" }
         return minimum
+    }
+
+    private fun invalid(packageName: String, declaration: String, cause: Exception): IllegalArgumentException {
+        val detail = if (cause is Resources.NotFoundException) "最低版本资源无法解析" else cause.message ?: cause.javaClass.simpleName
+        return IllegalArgumentException("Legacy 模块 $packageName xposedminversion=${declaration.take(128)}：$detail", cause)
     }
     private const val ANDROID = "http://schemas.android.com/apk/res/android"
 }

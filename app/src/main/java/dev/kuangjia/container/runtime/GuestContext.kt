@@ -79,6 +79,8 @@ open class GuestContext(base: Context, private val info: ApplicationInfo, privat
     private fun external(name: String) = directory("external/$name")
     override fun getPackageName() = info.packageName
     override fun getApplicationInfo() = info
+    // Isolated splits are rejected on import. Non-isolated splits share this guest context.
+    override fun createContextForSplit(splitName: String): Context = this
     override fun getPackageCodePath() = info.sourceDir
     override fun getPackageResourcePath() = info.publicSourceDir
     override fun getClassLoader() = loader

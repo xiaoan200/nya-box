@@ -58,7 +58,7 @@ class MainActivity : ManagerActivity() {
     private var installedList: InstalledCards?=null
     private var installedStatus: TextView?=null
     private var installedRefresh: MaterialButton?=null
-    private val importer=registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { model.importApk(it) } }
+    private val importer=registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris -> if (uris.isNotEmpty()) model.importApks(uris) }
     private val exporter=registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri -> if(uri!=null) model.export(uri) else model.exportText=null }
     private fun dp(value: Int)=(value*resources.displayMetrics.density).toInt()
     private fun color(id: Int)=getColor(id)
@@ -319,10 +319,11 @@ class MainActivity : ManagerActivity() {
     }
     private fun chooseImportSource() {
         dialog=ManagerDialogBuilder(this).setTitle("导入 APK")
-            .setItems(arrayOf("已安装应用", "文件管理器")) { _,index ->
+            .setItems(arrayOf("已安装应用", "文件管理器（APK 多选，APKS / XAPK / APKM 单选）")) { _,index ->
                 if (!model.busy) {
                     if (index == 0) model.showInstalledApps()
-                    else importer.launch(arrayOf("application/vnd.android.package-archive"))
+                    // File providers frequently classify APKM/XAPK as octet-stream or omit MIME.
+                    else importer.launch(arrayOf("*/*"))
                 }
             }.setNegativeButton("取消",null).show()
     }
@@ -372,7 +373,7 @@ class MainActivity : ManagerActivity() {
             selection.loading -> "正在读取已安装应用…"
             selection.error != null -> selection.error
             rows.isEmpty() -> "没有匹配的应用，可修改搜索或显示系统应用。"
-            else -> "${rows.size} 个应用 · 拆分 APK 暂不支持"
+            else -> "${rows.size} 个应用 · 拆分包将整组导入"
         }
         installedRefresh?.isEnabled=!model.busy
         val canCancel=!model.busy || selection.loading
@@ -396,20 +397,20 @@ class MainActivity : ManagerActivity() {
                 layoutParams=RecyclerView.LayoutParams(-1,-2)
             })
         override fun onBindViewHolder(holder: InstalledHolder,position: Int) {
-            val item=rows[position]; val enabled=!item.split && !model.busy
+            val item=rows[position]; val enabled=item.supported && !model.busy
             holder.body.removeAllViews()
-            holder.body.alpha=if(item.split) 0.5f else 1f
+            holder.body.alpha=if(enabled) 1f else 0.5f
             holder.body.isEnabled=enabled; holder.body.isClickable=enabled; holder.body.isFocusable=enabled
-            holder.body.contentDescription="${item.label}，${item.name}，${if(item.split) "不支持拆分 APK" else "导入"}"
+            holder.body.contentDescription="${item.label}，${item.name}，${item.description}"
             holder.body.addView(ImageView(this@MainActivity).apply {
                 setImageDrawable(item.icon ?: androidx.appcompat.content.res.AppCompatResources.getDrawable(this@MainActivity,R.drawable.ic_apps))
                 importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
             },LinearLayout.LayoutParams(dp(40),dp(40)).apply { marginEnd=dp(12) })
             holder.body.addView(column().apply {
                 addView(text(item.label,16f)); addView(text(item.name,12f,true))
-                addView(text(if(item.split) "不支持拆分 APK" else "版本 ${item.version.ifBlank { item.code.toString() }}${if(item.system) " · 系统应用" else ""}",12f,true))
+                addView(text("版本 ${item.version.ifBlank { item.code.toString() }} · ${item.description}${if(item.system) " · 系统应用" else ""}",12f,true))
             },LinearLayout.LayoutParams(0,-2,1f))
-            holder.body.setOnClickListener { if(!item.split && !model.busy) model.importInstalledApk(item) }
+            holder.body.setOnClickListener { if(item.supported && !model.busy) model.importInstalledApk(item) }
         }
     }
     private fun showDetail() {
@@ -575,7 +576,7 @@ class MainActivity : ManagerActivity() {
             header.addView(ImageView(this@MainActivity).apply { setImageDrawable(item.icon ?: getDrawable(R.drawable.ic_apps)); importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO },LinearLayout.LayoutParams(dp(48),dp(48)).apply { marginEnd=dp(14) })
             header.addView(column().apply {
                 addView(text(item.title,20f).apply { setTypeface(typeface,Typeface.BOLD) })
-                addView(text(record.version,12f,true))
+                addView(text(record.version + (record.apkSet?.let { " · 基础包 + ${it.parts.size-1} 个拆分包" } ?: ""),12f,true))
             },LinearLayout.LayoutParams(0,-2,1f))
             header.addView(action("",false) { more(item,header) }.apply { setIconResource(R.drawable.ic_more); contentDescription="${item.title}的更多操作"; minWidth=dp(48); minimumWidth=dp(48); setPadding(dp(12),0,dp(12),0) },LinearLayout.LayoutParams(dp(48),dp(48)))
             body.addView(header); body.addView(text(item.entry,13f,true))
@@ -596,7 +597,15 @@ class MainActivity : ManagerActivity() {
         if(item.record.module==null) popup.menu.add("选择启动入口").setOnMenuItemClickListener { model.launch(item.record.name,true); true }
         else popup.menu.add("打开模块设置").setOnMenuItemClickListener { model.launch(item.record.name,purpose=dev.kuangjia.container.store.LaunchPurpose.MODULE_SETTINGS); true }
         popup.menu.add("应用详情").setOnMenuItemClickListener {
-            dialog=ManagerDialogBuilder(this).setTitle(item.title).setMessage("${item.record.name}\n版本 ${item.record.version}\nABI ${item.record.abis.joinToString().ifEmpty { "无原生库" }}\nSHA-256\n${item.record.sha256}").setPositiveButton("关闭",null).show(); true
+            val record = item.record
+            val message = buildString {
+                append("${record.name}\n版本 ${record.version}\nABI ${record.abis.joinToString().ifEmpty { "无原生库" }}\n基础包 SHA-256\n${record.sha256}")
+                record.apkSet?.let { set ->
+                    append("\n\n整组 SHA-256\n${set.id}")
+                    for (part in set.parts.drop(1)) append("\n${if (part.feature) "功能" else "配置"} · ${part.name} · ${part.bytes} 字节")
+                }
+            }
+            dialog=ManagerDialogBuilder(this).setTitle(item.title).setMessage(message).setPositiveButton("关闭",null).show(); true
         }
         popup.menu.add("卸载").setOnMenuItemClickListener {
             dialog=ManagerDialogBuilder(this).setTitle("卸载 ${item.title}？").setMessage("将删除该应用的容器数据，此操作无法撤销。")
