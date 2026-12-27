@@ -43,6 +43,7 @@ object GuestRuntime {
     private var initFailure: Throwable? = null
     private lateinit var providerMetadata: ProviderMetadata
     private val moduleSplits = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+    internal val modulePackageContexts = GuestPackageContextRegistry()
     @JvmStatic fun moduleResourceSplits(path: String): Array<String> {
         if (moduleSplits.isEmpty()) return emptyArray()
         return moduleSplits[File(path).canonicalPath].orEmpty().toTypedArray()
@@ -277,6 +278,7 @@ object GuestRuntime {
             api100Frameworks.forEach { try { it.rollback() } catch (cleanup: Throwable) { original.addSuppressed(cleanup) } }
             api100Frameworks.clear()
             moduleSplits.clear()
+            modulePackageContexts.clear()
             try { LegacyModules.clear() } catch (cleanup: Throwable) { original.addSuppressed(cleanup) }
             frameworks.clear(); modules.clear(); modulePackages.clear(); providers.clear()
             try { DownloadRuntime.clear() } catch (cleanup: Throwable) { original.addSuppressed(cleanup) }
@@ -317,6 +319,20 @@ object GuestRuntime {
             val cl = ModuleInitialization.run(record.name, entryNames, "CLASS_LOADER") {
                 DexClassLoader(dexPath(moduleInfo, "module:${record.name}"), File(moduleInfo.dataDir, "code_cache").apply { mkdirs() }.path, moduleInfo.nativeLibraryDir, moduleParent)
             }
+            val moduleContext = ModuleInitialization.run(record.name, entryNames, "PACKAGE_CONTEXT") {
+                val moduleAssets = AssetManager::class.java.getDeclaredConstructor().newInstance()
+                val addAssetPath = AssetManager::class.java.getDeclaredMethod("addAssetPath", String::class.java)
+                moduleInfo.apkFiles().forEach { apk ->
+                    val cookie = addAssetPath.invoke(moduleAssets, apk.path) as Int
+                    check(cookie > 0) { "无法加载模块资源：${apk.name}" }
+                }
+                GuestModuleContext(host, moduleInfo, cl,
+                    Resources(moduleAssets, host.resources.displayMetrics, host.resources.configuration))
+            }
+            ModuleInitialization.run(record.name, entryNames, "PACKAGE_CONTEXT_REGISTER") {
+                modulePackageContexts.register(moduleContext)
+            }
+            runCatching { RuntimeLog.line("MODULE_CONTEXT_BOUND package=${record.name} source=${moduleInfo.sourceDir} native=${moduleInfo.nativeLibraryDir} loader=${cl.javaClass.name}") }
             HostBridgeClassLoader.logPolicy(record.name, "module", record.module.targetApi)
             RuntimeLog.line("NATIVE_SEARCH_PATH package=${record.name} abi=${NativeBridge.processAbi()} directory=${moduleInfo.nativeLibraryDir}")
             val framework = ModuleFramework(moduleInfo)

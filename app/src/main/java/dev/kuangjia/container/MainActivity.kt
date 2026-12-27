@@ -641,16 +641,26 @@ class MainActivity : ManagerActivity() {
     private fun offerCommonPermissions() {
         if(isFinishing || isDestroyed || model.detail!=null || dialog?.isShowing==true) return
         val store=ManagerPreferences.store(this)
-        if(store.getBoolean("common-permissions-offered",false)) return
-        store.edit().putBoolean("common-permissions-offered",true).apply()
+        val commonOffered=store.getBoolean("common-permissions-offered",false)
+        val overlayOffered=store.getBoolean("overlay-permission-offered",false)
         val missing=ManagerPermissions.missing(ManagerPermissions.groups(Build.VERSION.SDK_INT)) {
             checkSelfPermission(it)==android.content.pm.PackageManager.PERMISSION_GRANTED
         }
-        if(missing.isEmpty()) return
-        dialog=ManagerDialogBuilder(this).setTitle("申请常用权限")
-            .setMessage("为导入应用申请通知、存储、相机、麦克风、位置、附近设备和电话状态权限。也可稍后在设置中按需申请。")
+        val requestCommon=!commonOffered && missing.isNotEmpty()
+        val requestOverlay=!overlayOffered && !android.provider.Settings.canDrawOverlays(this)
+        store.edit().putBoolean("common-permissions-offered",true).putBoolean("overlay-permission-offered",true).apply()
+        if(!requestCommon && !requestOverlay) return
+        val message=when {
+            requestCommon && requestOverlay -> "导入的应用或模块可能需要通知、存储、相机等常用权限和悬浮窗权限。点击申请后会依次处理。也可稍后在设置中按需申请。"
+            requestOverlay -> "导入的应用或模块可能需要悬浮窗权限。点击申请后会打开系统设置；也可稍后在设置中申请。"
+            else -> "为导入应用申请通知、存储、相机、麦克风、位置、附近设备和电话状态权限。也可稍后在设置中按需申请。"
+        }
+        dialog=ManagerDialogBuilder(this).setTitle(if(requestOverlay) "申请应用权限" else "申请常用权限")
+            .setMessage(message)
             .setNegativeButton("稍后",null).setPositiveButton("申请") { _,_->
-                startActivity(Intent(this,PermissionsActivity::class.java).putExtra("request-common-permissions",true))
+                startActivity(Intent(this,PermissionsActivity::class.java)
+                    .putExtra("request-common-permissions",requestCommon)
+                    .putExtra("request-overlay-permission",requestOverlay))
             }.show()
     }
     private fun showTheme() { startActivity(Intent(this,ThemeSettingsActivity::class.java)) }
@@ -790,7 +800,7 @@ class MainActivity : ManagerActivity() {
             })
             11 -> row("采集输入卡顿","下一次启动采集一次，不记录输入文字",R.drawable.ic_bug_report,
                 checked=model.sampleInput,changed={ model.sampleInput=it })
-            13 -> row("权限管理","申请常用权限并查看授权状态",R.drawable.ic_shield,action={
+            13 -> row("权限管理","管理常用权限与悬浮窗授权",R.drawable.ic_shield,action={
                 startActivity(Intent(this,PermissionsActivity::class.java))
             })
             14 -> row("关于喵盒","版本信息、错误报告与项目主页",R.drawable.ic_info,action={ showAbout() })

@@ -7,10 +7,11 @@ android {
         applicationId 'io.box.nya'
         minSdk 28
         targetSdk 34
-        versionCode 87
-        versionName '1.0.0'
+        versionCode 90
+        versionName '1.0.1'
         ndk { abiFilters 'arm64-v8a', 'x86_64' }
         externalNativeBuild { cmake { cppFlags '-std=c++23'; arguments '-DANDROID_STL=c++_shared', "-DCMAKE_MAKE_PROGRAM=${rootProject.file('tools/ninja/ninja.exe').path.replace('\\','/')}" } }
+        testInstrumentationRunner 'dev.kuangjia.container.TestRunner'
     }
     externalNativeBuild { cmake { path file('src/main/cpp/CMakeLists.txt'); version '3.31.6' } }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
@@ -28,6 +29,7 @@ android {
             // Generated from the checked-in manifest; all existing declarations are retained.
             manifest.srcFile layout.buildDirectory.file('generated/activity-proxies/AndroidManifest.xml')
         }
+        androidTest { assets.srcDir layout.buildDirectory.dir('fixture-assets') }
     }
 }
 // Stable names are part of the on-disk ActivityProxyPool schema. Never reorder/reuse slots.
@@ -92,6 +94,22 @@ dependencies {
     implementation 'androidx.lifecycle:lifecycle-viewmodel:2.8.7'
     implementation 'androidx.lifecycle:lifecycle-livedata:2.8.7'
     implementation files('../third_party/libxposed-102/classes.jar')
+    testImplementation 'junit:junit:4.13.2'
+    androidTestImplementation 'junit:junit:4.13.2'
+}
+tasks.register('prepareFixtureAssets', Sync) {
+    dependsOn ':test-app:assembleDebug', ':test-module:assembleDebug', ':test-module-legacy:assembleDebug', ':test-module-100:assembleDebug', ':test-module-102:assembleDebug', ':test-loader-fixture:assembleDebug'
+    from(project(':test-loader-fixture').layout.buildDirectory.file('outputs/apk/debug/test-loader-fixture-debug.apk'))
+    from(project(':test-app').layout.buildDirectory.file('outputs/apk/debug/test-app-debug.apk'))
+    from(project(':test-module').layout.buildDirectory.file('outputs/apk/debug/test-module-debug.apk'))
+    ['legacy', '100', '102'].each { family -> from(project(":test-module-$family").layout.buildDirectory.file("outputs/apk/debug/test-module-$family-debug.apk")) }
+    if (project.hasProperty('externalTestModule')) {
+        from(project.property('externalTestModule')) { rename { 'external-module.apk' } }
+    }
+    into layout.buildDirectory.dir('fixture-assets')
+}
+tasks.configureEach {
+    if (name == 'mergeDebugAndroidTestAssets' || (name.contains('AndroidTest') && name.toLowerCase().contains('lint'))) dependsOn 'prepareFixtureAssets'
 }
 
 tasks.register('prepareApi100Runtime', Sync) {
