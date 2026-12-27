@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.*
 import android.content.pm.ApplicationInfo
 import android.content.res.AssetManager
+import android.content.res.Configuration
 import android.content.res.Resources
 import android.database.sqlite.SQLiteDatabase
 import android.database.DatabaseErrorHandler
@@ -199,6 +200,21 @@ open class GuestContext(base: Context, private val info: ApplicationInfo, privat
         if (GuestBroadcasts.deliver(this, info.packageName, intent, receiverPermission)) return
         baseContext.sendBroadcast(intent, receiverPermission)
     }
+    override fun createConfigurationContext(overrideConfiguration: Configuration): Context {
+        val platformContext = baseContext.createConfigurationContext(overrideConfiguration)
+        val platformResources = platformContext.resources
+        val configuredResources = if (guestResources is android.content.res.XResources) {
+            android.content.res.XResources(guestResources.assets, platformResources.displayMetrics,
+                platformResources.configuration, info.sourceDir, info.packageName)
+        } else {
+            Resources(guestResources.assets, platformResources.displayMetrics, platformResources.configuration)
+        }
+        return newConfigurationContext(configuredResources)
+    }
+    protected open fun newConfigurationContext(resources: Resources): GuestContext =
+        GuestContext(this, info, loader, resources).also { configured ->
+            currentApplicationOrNull()?.let(configured::bindApplication)
+        }
     override fun createPackageContext(packageName: String, flags: Int): Context {
         if (packageName == info.packageName) return this
         return GuestRuntime.modulePackageContexts.find(packageName) ?: super.createPackageContext(packageName, flags)
