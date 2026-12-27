@@ -3,7 +3,7 @@
   <h3 align="center">Ciallo～(∠・ω< )⌒★</h3>
 # 喵盒
 
-免 Root Android 应用容器。当前版本 **1.0.1（91）**，包名 `io.box.nya`。修复模块调用 `createConfigurationContext()` 后包身份回退为宿主的问题。
+免 Root Android 应用容器。当前版本 **1.0.1（92）**，包名 `io.box.nya`。修复模块 Context 身份和模块设置保存校验问题。
 
 ## 使用
 

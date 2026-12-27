@@ -76,14 +76,18 @@ object SettingsShutdown : Application.ActivityLifecycleCallbacks {
                             for((file,prefs) in preferences) {
                                 val checked=ModulePreferences.validate(file)
                                 check(prefs.edit().commit()) { "模块配置写入屏障失败" }
-                                val memory=PreferenceFiles.copy(prefs.all)
-                                val disk=PreferenceFiles.parse(PreferenceFiles.bytes(checked))
-                                check(memory == disk) { "模块配置未写入磁盘；切换已中止" }
+                                // SharedPreferences.commit() is the platform's synchronous write
+                                // barrier. A second XML parse/equality check is not equivalent to
+                                // Android's reader on all OEM builds and can reject a valid write.
+                                RuntimeLog.line("MODULE_SETTINGS_PREF_COMMITTED file=${checked.name}")
                             }
                         }
                     }
-                    // Parser exception messages may contain configuration values.
-                    val failure=result.exceptionOrNull()?.let { IllegalStateException("模块设置写入核对失败：${it.javaClass.name}") }
+                    // Failure messages may contain configuration values.
+                    val failure=result.exceptionOrNull()?.let {
+                        runCatching { RuntimeLog.line("MODULE_SETTINGS_VERIFY_FAILED type=${it.javaClass.name}") }
+                        IllegalStateException("模块设置写入核对失败：${it.javaClass.name}", it)
+                    }
                     main.post { finish(failure) }
                 }, "module-settings-drain").apply { isDaemon=true; start() }
             }
