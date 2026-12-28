@@ -15,6 +15,8 @@ import io.github.libxposed.api.XposedModuleInterface.*
 import java.io.File
 import java.io.RandomAccessFile
 import java.lang.reflect.InvocationTargetException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 object GuestRuntime {
     const val PACKAGE = "dev.kuangjia.package"
@@ -23,6 +25,7 @@ object GuestRuntime {
     const val PURPOSE = "dev.kuangjia.purpose"
     const val ENTRY = "dev.kuangjia.entry"
     const val PROCESS = "dev.kuangjia.process"
+    const val RESOLVED_TYPE = "dev.kuangjia.resolved_type"
     var launchPurpose = LaunchPurpose.APPLICATION; private set
     lateinit var host: Application; private set
     lateinit var context: GuestContext; private set
@@ -43,12 +46,23 @@ object GuestRuntime {
     private var initFailure: Throwable? = null
     private lateinit var providerMetadata: ProviderMetadata
     private val moduleSplits = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+    private val localizedReceivers = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     internal val modulePackageContexts = GuestPackageContextRegistry()
     @JvmStatic fun moduleResourceSplits(path: String): Array<String> {
         if (moduleSplits.isEmpty()) return emptyArray()
         return moduleSplits[File(path).canonicalPath].orEmpty().toTypedArray()
     }
     private val providers = mutableMapOf<ComponentName, ContentProvider>()
+    private class ProviderInitialization(val epoch: Long) {
+        val completed = CountDownLatch(1)
+        @Volatile var ownerThread: Thread? = null
+        @Volatile var provider: ContentProvider? = null
+        @Volatile var failure: Throwable? = null
+    }
+    private val providerLock = Any()
+    private val providerInitializations = mutableMapOf<ComponentName, ProviderInitialization>()
+    private var providerEpoch = 0L
+    private val providerMainHandler by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { Handler(Looper.getMainLooper()) }
     private val modules = java.util.concurrent.CopyOnWriteArrayList<XposedModule>()
     private val modulePackages = java.util.IdentityHashMap<XposedModule, String>()
     private val api100Frameworks = mutableListOf<Api100Framework>()
@@ -157,6 +171,7 @@ object GuestRuntime {
         artifactUse = use
         launchPurpose = purpose
         active = name
+        localizedReceivers.clear()
         var stage = "MODULE_SCOPE"
         val clock = SystemClock.elapsedRealtime()
         // A launch of a large APK spends most of its wall time inside this function on the guest
@@ -184,6 +199,7 @@ object GuestRuntime {
             initialEntry = entry
             enter("PROCESS_QUERIES")
             GuestProcesses.activate(name, logicalProcess)
+            providerMetadata.hostRemoteProvidersInProcess(logicalProcess)
             enter("APPLICATION_QUERY")
             GuestApplicationQueries.install()
             enter("SETTINGS_IDENTITY")
@@ -278,9 +294,10 @@ object GuestRuntime {
             api100Frameworks.forEach { try { it.rollback() } catch (cleanup: Throwable) { original.addSuppressed(cleanup) } }
             api100Frameworks.clear()
             moduleSplits.clear()
+            localizedReceivers.clear()
             modulePackageContexts.clear()
             try { LegacyModules.clear() } catch (cleanup: Throwable) { original.addSuppressed(cleanup) }
-            frameworks.clear(); modules.clear(); modulePackages.clear(); providers.clear()
+            frameworks.clear(); modules.clear(); modulePackages.clear(); clearProviderState()
             try { DownloadRuntime.clear() } catch (cleanup: Throwable) { original.addSuppressed(cleanup) }
             try { GuestStorageVolumes.clear() } catch (cleanup: Throwable) { original.addSuppressed(cleanup) }
             try { GuestNetworkPolicy.clear() } catch (cleanup: Throwable) { original.addSuppressed(cleanup) }
@@ -471,9 +488,19 @@ object GuestRuntime {
         intent.setExtrasClassLoader(targetLoader)
         val original = intent.getParcelableExtra<Intent>(ORIGINAL) ?: intent
         original.setExtrasClassLoader(targetLoader)
+        if (original !== intent && original.type == null) {
+            intent.getStringExtra(RESOLVED_TYPE)?.let { original.setDataAndType(original.data, it) }
+        }
         return original
     }
     fun routeActivity(intent: Intent): Intent = ActivityProxyRegistry.route(intent)
+    internal fun canRouteBroadcastPendingIntent(intent: Intent): Boolean {
+        val component = intent.component ?: return false
+        if (component.packageName != active) return false
+        if (intent.`package` != null && intent.`package` != component.packageName) return false
+        val declaration = info.receivers.orEmpty().firstOrNull { it.name == component.className } ?: return false
+        return declaration.enabled && declaration.applicationInfo.enabled
+    }
     @JvmOverloads fun broadcast(intent: Intent, receiverPermission: String? = null): Boolean {
         val component = intent.component ?: return false
         if (component.packageName != active) return false
@@ -482,7 +509,9 @@ object GuestRuntime {
             !GuestBroadcasts.hasPermission(host, receiverPermission)) return true
         // A manifest component's permission gate permits its own UID. This differs from
         // the required sender permission of a dynamically registered receiver.
-        GuestProcesses.requireLocal(declaration, processName)
+        if (!GuestProcesses.isLocal(declaration, processName))
+            if (localizedReceivers.add(declaration.name))
+                RuntimeLog.line("RECEIVER_PROCESS_LOCALIZED ${declaration.name} declared=${GuestProcesses.component(declaration)} runtime=$processName")
         val receiver = loader.loadClass(declaration.name).getDeclaredConstructor().newInstance() as BroadcastReceiver
         receiver.onReceive(context, Intent(intent))
         RuntimeLog.line("RECEIVER_DELIVERED ${declaration.name}")
@@ -492,19 +521,85 @@ object GuestRuntime {
         installProviderRouting()
         providerMetadata.initializationCandidates().forEach { providerInfo ->
             if (!GuestProcesses.isLocal(providerInfo, processName)) {
-                RuntimeLog.line("PROVIDER_DEFERRED ${providerInfo.name} process=${providerInfo.processName} authority=${providerInfo.authority}; cross-process access unsupported")
+                RuntimeLog.line("PROVIDER_DEFERRED ${providerInfo.name} process=${providerInfo.processName} authority=${providerInfo.authority}; single guest process will host on demand")
                 return@forEach
             }
-            val provider = loader.loadClass(providerInfo.name).getDeclaredConstructor().newInstance() as ContentProvider
-            // Providers may cast the supplied Context directly to Application.
-            // The bound guest Application delegates storage/resources to GuestContext.
-            val providerContext = application
-            RuntimeLog.line("PROVIDER_ATTACH ${providerInfo.name} context=${providerContext.javaClass.name}")
-            provider.attachInfo(providerContext, providerInfo)
-            RuntimeLog.line("PROVIDER_ATTACHED ${providerInfo.name}")
-            providers[ComponentName(providerInfo.packageName, providerInfo.name)] = provider
+            providerForAccess(providerInfo)
         }
     }
+
+    /** Attach on the guest main thread, like ActivityThread.installProvider, and share concurrent opens. */
+    private fun providerForAccess(providerInfo: ProviderInfo): ContentProvider {
+        val component = ComponentName(providerInfo.packageName, providerInfo.name)
+        val (request, initializer) = synchronized(providerLock) {
+            providers[component]?.let { return it }
+            providerInitializations[component]?.let { it to false } ?: run {
+                ProviderInitialization(providerEpoch).also { providerInitializations[component] = it } to true
+            }
+        }
+
+        if (initializer) {
+            val attach = Runnable {
+                request.ownerThread = Thread.currentThread()
+                try {
+                    synchronized(providerLock) {
+                        check(request.epoch == providerEpoch) { "Guest Provider initialization was abandoned" }
+                    }
+                    val provider = loader.loadClass(providerInfo.name).getDeclaredConstructor().newInstance() as ContentProvider
+                    // The bound guest Application supplies the same guest identity to local and hosted providers.
+                    val providerContext = application
+                    RuntimeLog.line("PROVIDER_ATTACH ${providerInfo.name} process=${providerInfo.processName} context=${providerContext.javaClass.name}")
+                    provider.attachInfo(providerContext, providerInfo)
+                    synchronized(providerLock) {
+                        check(request.epoch == providerEpoch) { "Guest Provider initialization was abandoned" }
+                        providers[component] = provider
+                    }
+                    request.provider = provider
+                    RuntimeLog.line("PROVIDER_ATTACHED ${providerInfo.name}")
+                } catch (failure: Throwable) {
+                    if (request.failure == null) request.failure = failure
+                } finally {
+                    synchronized(providerLock) {
+                        if (providerInitializations[component] === request) providerInitializations.remove(component)
+                    }
+                    request.completed.countDown()
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) attach.run()
+            else if (!providerMainHandler.post(attach)) {
+                request.failure = IllegalStateException("Guest main looper rejected Provider initialization")
+                synchronized(providerLock) { if (providerInitializations[component] === request) providerInitializations.remove(component) }
+                request.completed.countDown()
+            }
+        } else if (Looper.myLooper() == Looper.getMainLooper()) {
+            val reason = if (request.ownerThread === Thread.currentThread()) "recursive" else "already queued"
+            throw IllegalStateException("Guest Provider initialization is $reason: ${providerInfo.name}")
+        }
+
+        val completed = try { request.completed.await(15, TimeUnit.SECONDS) }
+        catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw IllegalStateException("Guest Provider initialization was interrupted: ${providerInfo.name}", interrupted)
+        }
+        if (!completed)
+            throw IllegalStateException("Guest Provider initialization timed out: ${providerInfo.name}")
+        request.failure?.let { throw IllegalStateException("Guest Provider initialization failed: ${providerInfo.name} (${it.javaClass.name})", it) }
+        return request.provider ?: synchronized(providerLock) { providers[component] }
+            ?: throw IllegalStateException("Guest Provider initialization completed without a provider: ${providerInfo.name}")
+    }
+
+    private fun clearProviderState() {
+        synchronized(providerLock) {
+            providerEpoch++
+            providers.clear()
+            providerInitializations.values.forEach { request ->
+                if (request.failure == null) request.failure = IllegalStateException("Guest process initialization was abandoned")
+                request.completed.countDown()
+            }
+            providerInitializations.clear()
+        }
+    }
+
     private fun installProviderRouting() {
         val resolver = context.contentResolver.javaClass
         resolver.declaredMethods.filter { it.name in setOf("acquireProvider", "acquireExistingProvider", "acquireUnstableProvider") }.forEach { method ->
@@ -512,13 +607,15 @@ object GuestRuntime {
                 val authority = chain.args.filterIsInstance<String>().lastOrNull()
                 if (authority == null || !providerMetadata.contains(authority)) return@intercept chain.proceed()
                 val declaration = providerMetadata.forAccess(authority, processName) ?: return@intercept null
-                val provider = providers[ComponentName(declaration.packageName, declaration.name)] ?: return@intercept null
+                val provider = providerForAccess(declaration)
                 ContentProvider::class.java.getDeclaredMethod("getIContentProvider").apply { isAccessible = true }.invoke(provider)
             }
         }
         resolver.declaredMethods.filter { it.name in setOf("releaseProvider", "releaseUnstableProvider") }.forEach { method ->
             HookEngine.builder(method).setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH).intercept { chain ->
-                val ours = providers.values.any { ContentProvider::class.java.getDeclaredMethod("getIContentProvider").apply { isAccessible = true }.invoke(it) === chain.args.firstOrNull() }
+                val ours = synchronized(providerLock) {
+                    providers.values.any { ContentProvider::class.java.getDeclaredMethod("getIContentProvider").apply { isAccessible = true }.invoke(it) === chain.args.firstOrNull() }
+                }
                 if (ours) true else chain.proceed()
             }
         }

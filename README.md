@@ -3,7 +3,7 @@
   <h3 align="center">Ciallo～(∠・ω< )⌒★</h3>
 # 喵盒
 
-免 Root Android 应用容器。当前版本 **1.0.1（92）**，包名 `io.box.nya`。修复模块 Context 身份和模块设置保存校验问题。
+免 Root Android 应用容器。当前源码版本 **1.0.1（93）**，包名 `io.box.nya`；修复广播 PendingIntent 路由与远程 Provider 的单 guest 进程承接。它不创建真实 remote process，也不覆盖 remote Service 或完整推送链。
 
 ## 使用
 

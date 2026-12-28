@@ -151,7 +151,7 @@ internal class GuestNotifications(
         val channel = requireNotNull(result.channelId) { "Notification channel is required" }
         Reflection.set(result, "mChannelId", namespace.channel(packageName, channel).systemId)
         result.group?.let {
-            Reflection.set(result, "mGroupKey", "kg.g." + PendingActivityIntents.key(packageName, android.content.Intent(it)))
+            Reflection.set(result, "mGroupKey", "kg.g." + PendingIntentIntents.key(packageName, android.content.Intent(it)))
         }
         result.publicVersion = source.publicVersion?.let { copy(it, depth + 1) }
         return result

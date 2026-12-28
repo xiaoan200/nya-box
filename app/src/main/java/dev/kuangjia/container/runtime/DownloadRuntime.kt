@@ -64,7 +64,7 @@ internal object DownloadRuntime {
                 val methods = (pending + service).map { name -> am.declaredMethods.single { it.name == name } } +
                     notification.map { name -> nm.declaredMethods.single { it.name == name } }
                 for (method in methods) {
-                    val signature = if (method.name in pending) PendingActivityIntents.signature(method) else null
+                    val signature = if (method.name in pending) PendingIntentIntents.signature(method) else null
                     if (method.name in service) GuestServices.validate(method)
                     if (method.name in notification) GuestNotifications.validate(method)
                     handles += register(method, Hooker { chain ->
@@ -72,10 +72,19 @@ internal object DownloadRuntime {
                         try {
                             when {
                                 signature != null -> {
-                                    val mapped = PendingActivityIntents.map(chain.args, signature, identity, GuestRuntime::routeActivity)
-                                    if (mapped == null) chain.proceed() else {
+                                    val mapped = PendingIntentIntents.map(chain.args, signature, identity,
+                                        GuestRuntime::routeActivity, GuestRuntime::canRouteBroadcastPendingIntent,
+                                        GuestRuntime.entryName())
+                                    if (mapped == null) {
+                                        PendingIntentIntents.broadcastFallbackReason(chain.args, signature, identity,
+                                            GuestRuntime::canRouteBroadcastPendingIntent)?.let { reason ->
+                                            diagnostic.count("PENDING_BROADCAST_UNMAPPED_$reason")
+                                        }
+                                        chain.proceed()
+                                    } else {
                                         val result = chain.proceed(mapped)
-                                        diagnostic.count(if (result == null) "PENDING_ACTIVITY_ABSENT" else "PENDING_ACTIVITY_RETURNED")
+                                        val kind = if (chain.args.firstOrNull() == 1) "BROADCAST" else "ACTIVITY"
+                                        diagnostic.count("PENDING_${kind}_${if (result == null) "ABSENT" else "RETURNED"}")
                                         result
                                     }
                                 }

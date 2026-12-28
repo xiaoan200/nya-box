@@ -15,6 +15,8 @@ internal class ProviderMetadata @JvmOverloads constructor(declarations: Array<ou
     private class Entry(val info: ProviderInfo) { val authorities = linkedSetOf<String>() }
     private val byComponent = linkedMapOf<ComponentName, Entry>()
     private val byAuthority = linkedMapOf<String, Entry>()
+    @Volatile private var remoteProviderHostProcess: String? = null
+    private val localizedAuthorities = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     init {
         declarations.forEach { provider ->
             val component = ComponentName(provider.packageName, provider.name)
@@ -44,10 +46,21 @@ internal class ProviderMetadata @JvmOverloads constructor(declarations: Array<ou
         return query(byAuthority[authority]?.info, flags)
     }
     fun resolveComponent(component: ComponentName, flags: Long): ProviderInfo? = query(byComponent[component]?.info, flags)
+    /** This container has one physical guest process; remote providers can be hosted there on demand. */
+    fun hostRemoteProvidersInProcess(processName: String) {
+        require(processName.isNotBlank()) { "Guest provider host process must not be blank" }
+        remoteProviderHostProcess = processName
+    }
     /** Known disabled/unavailable guest authorities must never fall through to the host. */
     fun forAccess(authority: String, processName: String): ProviderInfo? {
         val provider = resolve(authority, 0) ?: return null
         if (!GuestProcesses.isLocal(provider, processName)) {
+            if (remoteProviderHostProcess == processName) {
+                if (localizedAuthorities.putIfAbsent(authority, true) == null) runCatching {
+                    report("PROVIDER_ACCESS_LOCALIZED authority=$authority declaredProcess=${GuestProcesses.component(provider)} runtimeProcess=$processName")
+                }
+                return copy(provider, true).apply { this.processName = processName }
+            }
             val reason = "Remote guest provider access is not supported: ${provider.name} authority=$authority process=${GuestProcesses.component(provider)} current=$processName"
             // Repeated on every access; the endfield session logged 14 identical lines and buried
             // the real evidence. Report each authority once and keep a running count instead.
